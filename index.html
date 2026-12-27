@@ -49,7 +49,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0b2e2a;font-family:sy
 <script type="module">
 import * as THREE from 'three';
 import FastNoiseLite from './FastNoiseLite.js';
-// koi-pond-v1-floor-caustics-fix: dynamic wave-sim + soft sky reflection + caustic depth; Recast nav + Jolt + FastNoiseLite + meshoptimizer
+// koi-pond-v1-flicker-cool-fix: stable adaptive DPR (down-only, no oscillation), calmer wave/caustics, cooler water; was floor-caustics-fix: dynamic wave-sim + soft sky reflection + caustic depth; Recast nav + Jolt + FastNoiseLite + meshoptimizer
 const params=new URLSearchParams(location.search);
 const canvas=document.getElementById('c');
 const renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
@@ -61,9 +61,14 @@ const camera=new THREE.PerspectiveCamera(46,1,.1,80);
 let GFX='high';
 try{const g=localStorage.getItem('koi-gfx');if(['low','mid','high'].includes(g))GFX=g;}catch(e){}
 const DPR={low:1,mid:1.3,high:1.75};
-let dprScale=1;
-function applySize(){
+let dprScale=1,lastW=0,lastH=0;
+function applySize(force=false){
  const w=innerWidth,h=innerHeight;
+ // Ignore mobile URL-bar show/hide resizes (same width, small height change):
+ // resizing the canvas + camera for those reads as a whole-screen flicker/jump.
+ if(!force&&w===lastW&&Math.abs(h-lastH)<90)return;
+ if(!force&&w===lastW&&h===lastH)return;
+ lastW=w;lastH=h;
  renderer.setPixelRatio(Math.min(devicePixelRatio||1,DPR[GFX])*dprScale);
  renderer.setSize(w,h);camera.aspect=w/h;
  // fit pond (rx~5, rz~7) fullscreen top view, slight tilt for depth
@@ -88,8 +93,8 @@ function pondNorm(x,z){const th=Math.atan2(z/RZ,x/RX);const r=pondR(th);
  return Math.hypot(x/(RX*r),z/(RZ*r))}
 
 // lights
-const hemi=new THREE.HemisphereLight(0xcfeaff,0x2e4a33,1.05);scene.add(hemi);
-const sun=new THREE.DirectionalLight(0xfff0d4,2.6);sun.position.set(6,11,4);
+const hemi=new THREE.HemisphereLight(0xd6ecff,0x24443c,1.05);scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xeaf2ff,2.45);sun.position.set(6,11,4);
 sun.castShadow=true;sun.shadow.mapSize.set(1024,1024);
 Object.assign(sun.shadow.camera,{left:-8,right:8,top:9,bottom:-9,near:2,far:30});
 sun.shadow.bias=-.0004;sun.shadow.normalBias=.03;scene.add(sun);scene.add(sun.target);
@@ -135,14 +140,14 @@ function stepWave(){
    if(!mask[idx]){next[idx]=0;continue;}
    const c=cur[idx];
    // neighbour outside the pond -> mirror centre: wave reflects off the bank
-   const l=mask[idx-1]?cur[idx-1]:c, r=mask[idx+1]?cur[idx+1]:c;
-   const u=mask[idx-w]?cur[idx-w]:c, d=mask[idx+w]?cur[idx+w]:c;
-   let v=((l+r+u+d)*0.5-prev[idx])*0.996;
-   next[idx]=v>1.6?1.6:v<-1.6?-1.6:v;}}
+   const l=mask[idx-1]?cur[idx-1]:c*0.15, r=mask[idx+1]?cur[idx+1]:c*0.15;
+   const u=mask[idx-w]?cur[idx-w]:c*0.15, d=mask[idx+w]?cur[idx+w]:c*0.15;
+   let v=((l+r+u+d)*0.5-prev[idx])*0.982;
+   next[idx]=v>0.6?0.6:v<-0.6?-0.6:v;}}
  WAVE.prev=cur;WAVE.cur=next;WAVE.next=prev;
  const data=WAVE.data,now=WAVE.cur;
  for(let i=0;i<now.length;i++){
-  const v=128+now[i]*95;data[i]=v<0?0:v>255?255:v;}
+  const v=128+now[i]*72;data[i]=v<0?0:v>255?255:v;}
  WAVE.tex.needsUpdate=true;
 }
 function sampleWave(x,z){
@@ -156,7 +161,7 @@ function updateWaves(dt){
  WAVE.windT-=dt; // gentle wind gusts keep the surface alive
  if(WAVE.windT<0){WAVE.windT=0.35+Math.random()*0.5;
   const p=randomPondPoint(0.9);
-  injectWave(p.x,p.z,0.55+Math.random()*0.5,0.045);}
+  injectWave(p.x,p.z,0.55+Math.random()*0.5,0.028);}
 }
 initWave(GFX==='low'?48:GFX==='mid'?64:80,GFX==='low'?96:GFX==='mid'?128:160);
 function addRipple(x,z,strength=1,ambient=false){
@@ -164,20 +169,21 @@ function addRipple(x,z,strength=1,ambient=false){
  if(ambient){slot=TOUCH_R+ambientIdx;ambientIdx=(ambientIdx+1)%(MAXR-TOUCH_R);}
  else{slot=rippleIdx;rippleIdx=(rippleIdx+1)%TOUCH_R;}
  ripples[slot].set(x,z,T,strength);
- injectWave(x,z,0.16+strength*0.22,strength*0.42);}
+ injectWave(x,z,0.16+strength*0.22,strength*0.30);}
 const rippleGLSL=`
  uniform vec4 uRip[${MAXR}];uniform float uTime;uniform sampler2D uWave;
  float waveH(vec2 p){
   vec2 uv=p/vec2(${9.4},${18.8})+0.5;
   return (texture2D(uWave,uv).r-0.5)*2.0;}
- vec2 waveGrad(vec2 p){float e=0.16;
-  return vec2(waveH(p+vec2(e,0.))-waveH(p-vec2(e,0.)),
-              waveH(p+vec2(0.,e))-waveH(p-vec2(0.,e)))/(2.0*e);}
+ vec2 waveGrad(vec2 p){float e=0.22;
+  vec2 g=vec2(waveH(p+vec2(e,0.))-waveH(p-vec2(e,0.)),
+              waveH(p+vec2(0.,e))-waveH(p-vec2(0.,e)))/(2.0*e);
+  return clamp(g,vec2(-1.1),vec2(1.1));}
  float rippleH(vec2 p){float h=0.;
   for(int i=0;i<${MAXR};i++){vec4 r=uRip[i];float age=uTime-r.z;
    if(age<0.||age>2.6||r.w<=0.)continue;
    float d=length(p-r.xy);float front=age*1.55;
-   float env=exp(-abs(d-front)*3.2)*exp(-age*1.55)*r.w;
+   float env=exp(-abs(d-front)*3.6)*exp(-age*2.3)*r.w;
    h+=sin((d-front)*22.)*env;}
   return h;}`;
 
@@ -232,30 +238,30 @@ const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex
     float wh=waveH(vP);
     // refraction: surface waves bend where the bottom appears
     vec2 rp=vP+grad*(0.10+0.22*depth)+wh*0.03;
-    vec3 shallow=vec3(.63,.59,.38),mid=vec3(.045,.37,.46),deep=vec3(.008,.15,.29);
+    vec3 shallow=vec3(.42,.55,.42),mid=vec3(.02,.34,.48),deep=vec3(.004,.13,.32);
     vec3 col=mix(shallow,mid,smoothstep(0.,.55,depth));
     col=mix(col,deep,smoothstep(.5,1.,depth));
     col*=0.97+0.05*sin(rp.x*9.1+rp.y*7.3)*sin(rp.y*11.7-rp.x*5.9); // soft mottling
-    col*=0.985+0.03*hash(floor(rp*60.));                           // fine sand grain
+    col*=0.995+0.01*hash(floor(rp*28.));                           // faint grain (high-freq grain shimmers)
     // caustic depth of field: crisp in the shallows, blurred + dimmer deep down
     float blur=mix(0.012,0.20,pow(depth,1.3));
     vec2 cp=rp*0.5+grad*0.16;
-    float ca=caust(cp,uTime*0.5);float wsum=1.;
+    float ca=caust(cp,uTime*0.34);float wsum=1.;
     if(uQuality>0.5){
-     ca+=0.7*(caust(cp+vec2(blur,blur*.6),uTime*0.5)
-             +caust(cp-vec2(blur,blur*.6),uTime*0.5));wsum+=1.4;}
+     ca+=0.7*(caust(cp+vec2(blur,blur*.6),uTime*0.34)
+             +caust(cp-vec2(blur,blur*.6),uTime*0.34));wsum+=1.4;}
     if(uQuality>1.5){
-     ca+=0.7*(caust(cp+vec2(-blur*.7,blur),uTime*0.5)
-             +caust(cp-vec2(-blur*.7,blur),uTime*0.5));wsum+=1.4;
+     ca+=0.7*(caust(cp+vec2(-blur*.7,blur),uTime*0.34)
+             +caust(cp-vec2(-blur*.7,blur),uTime*0.34));wsum+=1.4;
      // second finer layer, counter-drifting, only where shallow enough to stay sharp
      ca+=0.55*caust(cp*1.9+vec2(3.7,-uTime*0.22),uTime*0.38)*(1.-depth);wsum+=0.55;}
     ca=pow(ca/wsum,0.8)*1.3;
     float focus=mix(0.55,0.18,depth);               // depth-of-field falloff
-    vec3 caTint=mix(vec3(.50,.92,.84),vec3(.88,.95,.58),clamp(.5+grad.x*1.4,0.,1.));
+    vec3 caTint=mix(vec3(.42,.90,.92),vec3(.62,.94,.96),clamp(.5+grad.x*1.4,0.,1.));
     col+=caTint*ca*focus*uCaustic;
     // wave lensing: crests focus light, troughs shade (soft, not ringy)
     col*=1.0+wh*0.16+clamp(dot(grad,vec2(.55,.35)),-1.,1.)*0.20*(1.-depth*.5);
-    col+=vec3(.35,.5,.48)*max(rippleH(vP),0.)*0.30;  // touch ripple light
+    col+=vec3(.28,.52,.58)*max(rippleH(vP),0.)*0.24;  // touch ripple light
     // depth fog: far/deep bottom melts into the water colour
     col=mix(col,deep*1.25,depth*depth*0.42);
     gl_FragColor=vec4(col*uTint,1.);}`});
@@ -263,9 +269,9 @@ const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex
 }
 // ---- water surface: transparent, ripples + sparkle + sky tint ----
 const waterUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex},
- uDeep:{value:new THREE.Color(0x0a4a4a)},uSky:{value:new THREE.Color(0x9fd4e8)},
- uSkyTop:{value:new THREE.Color(0x5aa7d6)},uHorizon:{value:new THREE.Color(0xd8f0f2)},
- uSunColor:{value:new THREE.Color(0xfff3d0)},
+ uDeep:{value:new THREE.Color(0x063f63)},uSky:{value:new THREE.Color(0x8fcbe8)},
+ uSkyTop:{value:new THREE.Color(0x3f8fc9)},uHorizon:{value:new THREE.Color(0xcfeaf4)},
+ uSunColor:{value:new THREE.Color(0xe8f3ff)},
  uSunDir:{value:new THREE.Vector3(0.45,0.8,0.3).normalize()},
  uSun:{value:1},uQuality:{value:2}};
 {
@@ -304,8 +310,8 @@ const waterUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex}
     vec2 grad=waveGrad(vP)*0.85+agrad*0.16;
     // soft micro-normal: two slow drifting swells (no dotted sparkle grid)
     vec2 micro=vec2(
-     sin(vP.x*3.1+uTime*.9)*.045+sin(vP.x*7.3-vP.y*5.1-uTime*1.15)*.022,
-     cos(vP.y*2.7-uTime*.8)*.045+cos(vP.y*6.1+vP.x*4.3+uTime*.95)*.022);
+     sin(vP.x*3.1+uTime*.55)*.030+sin(vP.x*7.3-vP.y*5.1-uTime*.7)*.013,
+     cos(vP.y*2.7-uTime*.5)*.030+cos(vP.y*6.1+vP.x*4.3+uTime*.6)*.013);
     vec3 N=normalize(vec3(-(grad.x*1.35+micro.x*1.5),1.0,-(grad.y*1.35+micro.y*1.5)));
     vec3 V=normalize(cameraPosition-vWorld);
     float ndv=max(dot(N,V),0.);
@@ -320,7 +326,7 @@ const waterUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex}
     sky=mix(sky,uSky,0.35);
     sky=mix(sky,vec3(1.04),cloudSoft*0.58*uSun);          // soft cloud sheen
     float sunAmt=max(dot(R,uSunDir),0.);
-    sky+=uSunColor*(pow(sunAmt,16.)*0.45+pow(sunAmt,140.)*1.1)*uSun; // glow + glint
+    sky+=uSunColor*(pow(sunAmt,16.)*0.32+pow(sunAmt,70.)*0.55)*uSun; // glow + glint
     float refl=clamp(0.36+0.72*fresnel+radial*radial*0.18
                      +clamp(length(grad)*0.20,0.,0.22),0.,0.86);
     // ---- refraction tint: clear at edges, deeper teal in the middle ----
@@ -328,7 +334,7 @@ const waterUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex}
     vec3 body=mix(uSky,uDeep,0.30+0.55*depthFake);
     vec3 col=mix(body,sky,refl);
     float ring=clamp(abs(h)*1.15+abs(waveH(vP))*0.85,0.,1.);
-    col+=uSunColor*ring*0.20*uSun;
+    col+=uSunColor*ring*0.13*uSun;
     float alpha=clamp(0.12+refl*0.50+depthFake*0.15+ring*0.20,0.,0.86);
     gl_FragColor=vec4(col,alpha);}`});
  const water=new THREE.Mesh(g,mat);water.renderOrder=6;scene.add(water);
@@ -828,15 +834,15 @@ function applyQuality(){
  if(WAVE.w!==w)initWave(w,h);
  sun.castShadow=GFX!=='low';}
 document.querySelectorAll('#panel [data-g]').forEach(b=>b.onclick=()=>{
- GFX=b.dataset.g;try{localStorage.setItem('koi-gfx',GFX)}catch(e){}dprScale=1;applySize();syncGfx();
+ GFX=b.dataset.g;try{localStorage.setItem('koi-gfx',GFX)}catch(e){}dprScale=1;slowWindows=0;adaptCooldown=6;applySize(true);syncGfx();
  applyQuality();});
 const MODES=[
- {icon:'☀️',sun:0xfff0d4,sunI:2.6,hemiI:1.05,bg:0x0e3d33,deep:0x0a4a5c,sky:0x9fd4e8,
-  skyTop:0x4f9fd2,horizon:0xdff4f2,sunCol:0xfff3d0,sunDir:[0.45,0.8,0.3],caustic:1,
-  tint:0xffffff,glow:0,fire:0,sunU:1,exp:1.12},
- {icon:'🌇',sun:0xff9a4d,sunI:2.0,hemiI:0.75,bg:0x2a2a3d,deep:0x0d3448,sky:0xd98a5e,
+ {icon:'☀️',sun:0xeaf2ff,sunI:2.45,hemiI:1.05,bg:0x0a3340,deep:0x063f63,sky:0x8fcbe8,
+  skyTop:0x3f8fc9,horizon:0xcfeaf4,sunCol:0xe8f3ff,sunDir:[0.45,0.8,0.3],caustic:1,
+  tint:0xeaf4ff,glow:0,fire:0,sunU:1,exp:1.08},
+ {icon:'🌇',sun:0xff9a4d,sunI:2.0,hemiI:0.75,bg:0x2a2a3d,deep:0x0a2f52,sky:0xc98a72,
   skyTop:0x46589a,horizon:0xf7b978,sunCol:0xffa050,sunDir:[-0.72,0.30,0.25],caustic:.55,
-  tint:0xf2c9a0,glow:.7,fire:.25,sunU:.8,exp:1.05},
+  tint:0xe3cdb4,glow:.7,fire:.25,sunU:.8,exp:1.05},
  {icon:'🌙',sun:0x9ab8ff,sunI:0.85,hemiI:0.42,bg:0x06181f,deep:0x062a33,sky:0x3a5a7a,
   skyTop:0x14263f,horizon:0x33506e,sunCol:0xcfe0ff,sunDir:[0.3,0.72,-0.42],caustic:.22,
   tint:0x8fa8c8,glow:2.2,fire:.95,sunU:.4,exp:1.0}];
@@ -927,7 +933,7 @@ function updateKoi(k,dt){
 }
 
 // ---- main loop + adaptive quality ----
-let fpsAcc=0,fpsN=0,fpsTimer=0,rainRippleT=0;
+let fpsAcc=0,fpsN=0,fpsTimer=0,rainRippleT=0,slowWindows=0,adaptCooldown=6;
 function animate(){
  requestAnimationFrame(animate);
  const dt=Math.min(clock.getDelta(),0.05);T+=dt;
@@ -990,17 +996,23 @@ function animate(){
   if(rainRippleT<0){rainRippleT=0.06;const p=randomPondPoint(0.95);
    addRipple(p.x,p.z,0.4,true);}}
  renderer.render(scene,camera);
- // adaptive DPR: keep max fps on phone
- fpsAcc+=dt;fpsN++;fpsTimer+=dt;
- if(fpsTimer>2.5){const avg=fpsAcc/fpsN;fpsAcc=0;fpsN=0;fpsTimer=0;
-  if(avg>0.021&&dprScale>0.55){dprScale*=0.82;applySize();}
-  else if(avg<0.0125&&dprScale<1){dprScale=Math.min(1,dprScale*1.12);applySize();}}
+ // Adaptive DPR, DOWN-ONLY: the old up/down loop oscillated every ~2.5s on
+ // 90/120Hz phones (fast window -> raise DPR -> slow window -> lower it),
+ // and each resize flashed the whole screen. Now: 6s warm-up, 4s windows,
+ // two consecutive slow windows, small steps, never raise again this session
+ // (changing Graphics preset resets it). No oscillation = no flicker.
+ fpsAcc+=dt;fpsN++;fpsTimer+=dt;adaptCooldown-=dt;
+ if(fpsTimer>4){const avg=fpsAcc/Math.max(1,fpsN);fpsAcc=0;fpsN=0;fpsTimer=0;
+  if(adaptCooldown<=0&&avg>0.023&&dprScale>0.6){
+   if(++slowWindows>=2){slowWindows=0;dprScale=Math.max(0.6,dprScale*0.88);
+    applySize(true);adaptCooldown=8;}}
+  else slowWindows=0;}
  window.__fps=dt>0?Math.round(1/Math.max(dt,0.001)):0;
 }
 
 // ---- build + start ----
 (async()=>{
- applySize();
+ applySize(true);
  await buildRocks();       // meshoptimizer-simplified rocks first (nav obstacles)
  buildLilies();buildReeds();buildLanterns();buildKoi();buildAmbient();
  for(const k of kois){const p=randomPondPoint();setGoal(k,p.x,p.z,'wander');}
