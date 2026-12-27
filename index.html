@@ -42,13 +42,13 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0b2e2a;font-family:sy
 <div id="panel"><button class="x" id="panelX" aria-label="Close">✕</button>
  <h3>Graphics</h3>
  <div class="row"><button data-g="low">Low</button><button data-g="mid">Mid</button><button data-g="high">High</button></div>
- <p>Higher = sharper water, shadows &amp; more sparkle. Quality also adapts automatically to keep the pond smooth on your phone.</p>
+ <p>Higher = finer wave physics, softer sky reflection, sharper caustics &amp; shadows. Quality also adapts automatically to keep the pond smooth on your phone.</p>
 </div>
 <script type="importmap">{"imports":{"three":"./three.module.js"}}</script>
 <script type="module">
 import * as THREE from 'three';
 import FastNoiseLite from './FastNoiseLite.js';
-// koi-pond-v1: top-view interactive pond; Recast nav + Jolt food physics + FastNoiseLite terrain + meshoptimizer rocks
+// koi-pond-v2-water: dynamic wave-sim + soft sky reflection + caustic depth; Recast nav + Jolt + FastNoiseLite + meshoptimizer
 const params=new URLSearchParams(location.search);
 const canvas=document.getElementById('c');
 const renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
@@ -96,9 +96,79 @@ sun.shadow.bias=-.0004;sun.shadow.normalBias=.03;scene.add(sun);scene.add(sun.ta
 const MAXR=28,ripples=[];
 for(let i=0;i<MAXR;i++)ripples.push(new THREE.Vector4(0,0,-99,0));
 let rippleIdx=0;const clock=new THREE.Clock();let T=0;
-function addRipple(x,z,strength=1){ripples[rippleIdx].set(x,z,T,strength);rippleIdx=(rippleIdx+1)%MAXR}
+// ---- dynamic wave physics: CPU heightfield, waves propagate / interfere / reflect off banks ----
+const WAVE={w:80,h:160,cur:null,prev:null,next:null,mask:null,data:null,tex:null,acc:0,windT:0,
+ bx:4.7,bz:9.4};
+function initWave(w,h){
+ WAVE.w=w;WAVE.h=h;
+ WAVE.cur=new Float32Array(w*h);WAVE.prev=new Float32Array(w*h);
+ WAVE.next=new Float32Array(w*h);WAVE.mask=new Uint8Array(w*h);
+ WAVE.data=new Uint8Array(w*h);
+ for(let j=0;j<h;j++)for(let i=0;i<w;i++){
+  const x=(i/(w-1)*2-1)*WAVE.bx,z=(j/(h-1)*2-1)*WAVE.bz;
+  WAVE.mask[j*w+i]=pondNorm(x,z)<1.0?1:0;WAVE.data[j*w+i]=128;}
+ if(WAVE.tex)WAVE.tex.dispose();
+ WAVE.tex=new THREE.DataTexture(WAVE.data,w,h,THREE.RedFormat);
+ WAVE.tex.magFilter=THREE.LinearFilter;WAVE.tex.minFilter=THREE.LinearFilter;
+ WAVE.tex.wrapS=WAVE.tex.wrapT=THREE.ClampToEdgeWrapping;WAVE.tex.needsUpdate=true;
+ try{waterUniforms.uWave.value=WAVE.tex;}catch(e){} // not yet declared on first init
+ try{bottomUniforms.uWave.value=WAVE.tex;}catch(e){}
+}
+function waveCell(x,z){return [Math.round((x/WAVE.bx*.5+.5)*(WAVE.w-1)),
+ Math.round((z/WAVE.bz*.5+.5)*(WAVE.h-1))];}
+function injectWave(x,z,radius,strength){
+ if(!WAVE.cur||pondNorm(x,z)>1.02)return;
+ const [ci,cj]=waveCell(x,z);
+ const cell=(WAVE.bx*2)/(WAVE.w-1),r=Math.max(1,Math.round(radius/cell));
+ for(let j=cj-r;j<=cj+r;j++)for(let i=ci-r;i<=ci+r;i++){
+  if(i<1||j<1||i>=WAVE.w-1||j>=WAVE.h-1)continue;
+  const idx=j*WAVE.w+i;if(!WAVE.mask[idx])continue;
+  const d=Math.hypot(i-ci,j-cj)/r;
+  if(d<1)WAVE.cur[idx]-=strength*Math.exp(-d*d*3.2)*(0.5+0.5*Math.cos(d*Math.PI));}
+}
+function stepWave(){
+ const {w,h,cur,prev,next,mask}=WAVE;
+ for(let j=1;j<h-1;j++){const row=j*w;
+  for(let i=1;i<w-1;i++){const idx=row+i;
+   if(!mask[idx]){next[idx]=0;continue;}
+   const c=cur[idx];
+   // neighbour outside the pond -> mirror centre: wave reflects off the bank
+   const l=mask[idx-1]?cur[idx-1]:c, r=mask[idx+1]?cur[idx+1]:c;
+   const u=mask[idx-w]?cur[idx-w]:c, d=mask[idx+w]?cur[idx+w]:c;
+   let v=((l+r+u+d)*0.5-prev[idx])*0.996;
+   next[idx]=v>1.6?1.6:v<-1.6?-1.6:v;}}
+ WAVE.prev=cur;WAVE.cur=next;WAVE.next=prev;
+ const data=WAVE.data,now=WAVE.cur;
+ for(let i=0;i<now.length;i++){
+  const v=128+now[i]*95;data[i]=v<0?0:v>255?255:v;}
+ WAVE.tex.needsUpdate=true;
+}
+function sampleWave(x,z){
+ if(!WAVE.cur)return 0;const [i,j]=waveCell(x,z);
+ if(i<0||j<0||i>=WAVE.w||j>=WAVE.h)return 0;
+ return WAVE.cur[j*WAVE.w+i];}
+function updateWaves(dt){
+ WAVE.acc+=dt;const step=1/60;let n=0;
+ const maxSteps=GFX==='low'?1:2;
+ while(WAVE.acc>=step&&n<maxSteps){stepWave();WAVE.acc-=step;n++;}
+ if(WAVE.acc>step*3)WAVE.acc=0;
+ WAVE.windT-=dt; // gentle wind gusts keep the surface alive
+ if(WAVE.windT<0){WAVE.windT=0.35+Math.random()*0.5;
+  const p=randomPondPoint(0.9);
+  injectWave(p.x,p.z,0.55+Math.random()*0.5,0.045);}
+}
+initWave(GFX==='low'?48:GFX==='mid'?64:80,GFX==='low'?96:GFX==='mid'?128:160);
+function addRipple(x,z,strength=1){
+ ripples[rippleIdx].set(x,z,T,strength);rippleIdx=(rippleIdx+1)%MAXR;
+ injectWave(x,z,0.16+strength*0.22,strength*0.42);}
 const rippleGLSL=`
- uniform vec4 uRip[${MAXR}];uniform float uTime;
+ uniform vec4 uRip[${MAXR}];uniform float uTime;uniform sampler2D uWave;
+ float waveH(vec2 p){
+  vec2 uv=p/vec2(${9.4},${18.8})+0.5;
+  return (texture2D(uWave,uv).r-0.5)*2.0;}
+ vec2 waveGrad(vec2 p){float e=0.16;
+  return vec2(waveH(p+vec2(e,0.))-waveH(p-vec2(e,0.)),
+              waveH(p+vec2(0.,e))-waveH(p-vec2(0.,e)))/(2.0*e);}
  float rippleH(vec2 p){float h=0.;
   for(int i=0;i<${MAXR};i++){vec4 r=uRip[i];float age=uTime-r.z;
    if(age<0.||age>2.6||r.w<=0.)continue;
@@ -124,7 +194,8 @@ const rippleGLSL=`
  ground.receiveShadow=true;scene.add(ground);
 }
 // ---- pond bottom: radial mesh, depth + caustics shader ----
-const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uTint:{value:new THREE.Color(0xffffff)}};
+const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex},
+ uTint:{value:new THREE.Color(0xffffff)},uQuality:{value:2},uCaustic:{value:1}};
 {
  const rings=26,segs=96,posA=[],uvA=[],idx=[];
  for(let ri=0;ri<=rings;ri++)for(let si=0;si<=segs;si++){
@@ -140,7 +211,8 @@ const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uTint:{value:new THRE
  const mat=new THREE.ShaderMaterial({uniforms:bottomUniforms,
   vertexShader:`varying vec2 vP;varying float vY;void main(){vP=uv;vY=position.y;
    gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
-  fragmentShader:`varying vec2 vP;varying float vY;uniform vec3 uTint;${rippleGLSL}
+  fragmentShader:`varying vec2 vP;varying float vY;
+   uniform vec3 uTint;uniform float uQuality,uCaustic;${rippleGLSL}
    float caust(vec2 p,float t){vec2 i=p;float c=1.;float inten=.005;
     for(int n=0;n<4;n++){float tt=t*(1.-(3.5/float(n+1)));
      i=p+vec2(cos(tt-i.x)+sin(tt+i.y),sin(tt-i.y)+cos(tt+i.x));
@@ -149,20 +221,46 @@ const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uTint:{value:new THRE
    float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
    void main(){
     float depth=clamp((-vY-0.25)/1.1,0.,1.);
-    vec3 shallow=vec3(.58,.60,.40),mid=vec3(.07,.38,.42),deep=vec3(.015,.16,.25);
+    vec2 grad=waveGrad(vP);
+    float wh=waveH(vP);
+    // refraction: surface waves bend where the bottom appears
+    vec2 rp=vP+grad*(0.10+0.22*depth)+wh*0.03;
+    vec3 shallow=vec3(.63,.59,.38),mid=vec3(.045,.37,.46),deep=vec3(.008,.15,.29);
     vec3 col=mix(shallow,mid,smoothstep(0.,.55,depth));
     col=mix(col,deep,smoothstep(.5,1.,depth));
-    col*=0.97+0.05*sin(vP.x*9.1+vP.y*7.3)*sin(vP.y*11.7-vP.x*5.9); // soft mottling
-    col*=0.985+0.03*hash(floor(vP*60.));                       // fine sand grain
-    float ca=caust(vP*0.5,uTime*0.5);
-    col+=vec3(.55,.78,.72)*ca*(1.-depth*.7)*0.95;             // sunlight caustics
-    col+=vec3(.35,.5,.48)*max(rippleH(vP),0.)*0.55;            // touch ripple light
+    col*=0.97+0.05*sin(rp.x*9.1+rp.y*7.3)*sin(rp.y*11.7-rp.x*5.9); // soft mottling
+    col*=0.985+0.03*hash(floor(rp*60.));                           // fine sand grain
+    // caustic depth of field: crisp in the shallows, blurred + dimmer deep down
+    float blur=mix(0.012,0.20,pow(depth,1.3));
+    vec2 cp=rp*0.5+grad*0.16;
+    float ca=caust(cp,uTime*0.5);float wsum=1.;
+    if(uQuality>0.5){
+     ca+=0.7*(caust(cp+vec2(blur,blur*.6),uTime*0.5)
+             +caust(cp-vec2(blur,blur*.6),uTime*0.5));wsum+=1.4;}
+    if(uQuality>1.5){
+     ca+=0.7*(caust(cp+vec2(-blur*.7,blur),uTime*0.5)
+             +caust(cp-vec2(-blur*.7,blur),uTime*0.5));wsum+=1.4;
+     // second finer layer, counter-drifting, only where shallow enough to stay sharp
+     ca+=0.55*caust(cp*1.9+vec2(3.7,-uTime*0.22),uTime*0.38)*(1.-depth);wsum+=0.55;}
+    ca=pow(ca/wsum,0.8)*1.3;
+    float focus=mix(1.75,0.55,depth);               // depth-of-field falloff
+    vec3 caTint=mix(vec3(.50,.92,.84),vec3(.88,.95,.58),clamp(.5+grad.x*1.4,0.,1.));
+    col+=caTint*ca*focus*uCaustic;
+    // wave lensing: crests focus light, troughs shade (soft, not ringy)
+    col*=1.0+wh*0.16+clamp(dot(grad,vec2(.55,.35)),-1.,1.)*0.20*(1.-depth*.5);
+    col+=vec3(.35,.5,.48)*max(rippleH(vP),0.)*0.30;  // touch ripple light
+    // depth fog: far/deep bottom melts into the water colour
+    col=mix(col,deep*1.25,depth*depth*0.42);
     gl_FragColor=vec4(col*uTint,1.);}`});
  const bottom=new THREE.Mesh(g,mat);bottom.receiveShadow=true;scene.add(bottom);
 }
 // ---- water surface: transparent, ripples + sparkle + sky tint ----
-const waterUniforms={uTime:{value:0},uRip:{value:ripples},
- uDeep:{value:new THREE.Color(0x0a4a4a)},uSky:{value:new THREE.Color(0x9fd4e8)},uSun:{value:1}};
+const waterUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex},
+ uDeep:{value:new THREE.Color(0x0a4a4a)},uSky:{value:new THREE.Color(0x9fd4e8)},
+ uSkyTop:{value:new THREE.Color(0x5aa7d6)},uHorizon:{value:new THREE.Color(0xd8f0f2)},
+ uSunColor:{value:new THREE.Color(0xfff3d0)},
+ uSunDir:{value:new THREE.Vector3(0.45,0.8,0.3).normalize()},
+ uSun:{value:1},uQuality:{value:2}};
 {
  const rings=18,segs=96,posA=[],uvA=[],idx=[];
  for(let ri=0;ri<=rings;ri++)for(let si=0;si<=segs;si++){
@@ -174,23 +272,58 @@ const waterUniforms={uTime:{value:0},uRip:{value:ripples},
  g.setAttribute('position',new THREE.Float32BufferAttribute(posA,3));
  g.setAttribute('uv',new THREE.Float32BufferAttribute(uvA,2));g.setIndex(idx);
  const mat=new THREE.ShaderMaterial({uniforms:waterUniforms,transparent:true,depthWrite:false,
-  vertexShader:`varying vec2 vP;${rippleGLSL}
+  vertexShader:`varying vec2 vP;varying vec3 vWorld;${rippleGLSL}
    void main(){vP=uv;vec3 p=position;
-    p.y+=rippleH(uv)*0.045+sin(uTime*1.3+uv.x*2.1+uv.y*1.7)*0.006;
-    gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.);}`,
-  fragmentShader:`varying vec2 vP;uniform vec3 uDeep,uSky;uniform float uSun;${rippleGLSL}
+    p.y+=waveH(uv)*0.055+rippleH(uv)*0.022
+        +sin(uTime*1.3+uv.x*2.1+uv.y*1.7)*0.005;
+    vec4 wp=modelMatrix*vec4(p,1.);vWorld=wp.xyz;
+    gl_Position=projectionMatrix*viewMatrix*wp;}`,
+  fragmentShader:`varying vec2 vP;varying vec3 vWorld;
+   uniform vec3 uDeep,uSky,uSkyTop,uHorizon,uSunColor,uSunDir;
+   uniform float uSun,uQuality;${rippleGLSL}
+   float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+   float vnoise(vec2 p){vec2 i=floor(p),f=fract(p);
+    f=f*f*(3.-2.*f);
+    return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),
+               mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+   float fbm(vec2 p){float v=0.,a=.55;
+    for(int i=0;i<4;i++){if(float(i)>uQuality+1.5)break;
+     v+=a*vnoise(p);p=p*2.03+vec2(11.3,7.9);a*=.5;}
+    return v;}
    void main(){
     float h=rippleH(vP);
-    float e=0.06;
-    float hx=rippleH(vP+vec2(e,0.))-h, hz=rippleH(vP+vec2(0.,e))-h;
-    vec2 grad=vec2(hx,hz)/e;
-    float wave=sin(vP.x*7.+uTime*1.6)*sin(vP.y*6.-uTime*1.25);
-    float sparkle=pow(max(0.,wave),10.)*0.28+pow(max(0.,sin(vP.x*13.7+vP.y*9.3-uTime*2.2)*sin(vP.y*11.3-vP.x*7.9+uTime*1.8)),18.)*0.4;
-    float ring=clamp(abs(h)*1.6,0.,1.);
-    vec3 col=mix(uDeep,uSky,0.34+0.30*clamp(length(grad)*.12,0.,1.));
-    col+=vec3(1.,.97,.88)*(sparkle*uSun+ring*.55);
-    float alpha=0.20+ring*0.38+sparkle*0.20;
-    gl_FragColor=vec4(col,clamp(alpha,0.,.82));}`});
+    float e=0.07;
+    vec2 agrad=vec2(rippleH(vP+vec2(e,0.))-h,rippleH(vP+vec2(0.,e))-h)/e;
+    vec2 grad=waveGrad(vP)*0.85+agrad*0.16;
+    // soft micro-normal: two slow drifting swells (no dotted sparkle grid)
+    vec2 micro=vec2(
+     sin(vP.x*3.1+uTime*.9)*.045+sin(vP.x*7.3-vP.y*5.1-uTime*1.15)*.022,
+     cos(vP.y*2.7-uTime*.8)*.045+cos(vP.y*6.1+vP.x*4.3+uTime*.95)*.022);
+    vec3 N=normalize(vec3(-(grad.x*1.35+micro.x*1.5),1.0,-(grad.y*1.35+micro.y*1.5)));
+    vec3 V=normalize(cameraPosition-vWorld);
+    float ndv=max(dot(N,V),0.);
+    float fresnel=0.035+0.965*pow(1.-ndv,5.);
+    float radial=clamp(length(vP/vec2(4.15,8.55)),0.,1.);
+    // ---- soft reflection: blurred procedural sky + clouds, bent by waves ----
+    vec3 R=reflect(-V,N);
+    vec2 skyUV=R.xz/(abs(R.y)+0.55)*1.15+grad*0.55;
+    float cloud=fbm(skyUV*1.35+vec2(uTime*0.014,uTime*0.006));
+    float cloudSoft=smoothstep(.30,.78,cloud);
+    vec3 sky=mix(uHorizon,uSkyTop,smoothstep(.02,.75,R.y));
+    sky=mix(sky,uSky,0.35);
+    sky=mix(sky,vec3(1.04),cloudSoft*0.58*uSun);          // soft cloud sheen
+    float sunAmt=max(dot(R,uSunDir),0.);
+    sky+=uSunColor*(pow(sunAmt,16.)*0.45+pow(sunAmt,140.)*1.1)*uSun; // glow + glint
+    float refl=clamp(0.36+0.72*fresnel+radial*radial*0.18
+                     +clamp(length(grad)*0.20,0.,0.22),0.,0.86);
+    // ---- refraction tint: clear at edges, deeper teal in the middle ----
+    float depthFake=smoothstep(1.,0.15,radial);
+    vec3 body=mix(uSky,uDeep,0.30+0.55*depthFake);
+    vec3 col=mix(body,sky,refl);
+    float ring=clamp(abs(h)*1.15+abs(waveH(vP))*0.85,0.,1.);
+    col+=uSunColor*ring*0.20*uSun;
+    float alpha=clamp(0.12+refl*0.50+depthFake*0.15+ring*0.20,0.,0.86);
+    gl_FragColor=vec4(col,alpha);}`});
  const water=new THREE.Mesh(g,mat);water.renderOrder=6;scene.add(water);
 }
 // ---- rocks: FastNoiseLite-displaced, meshoptimizer-simplified, instanced ----
@@ -675,18 +808,35 @@ $('gfxBtn').onclick=()=>{$('panel').style.display='block';syncGfx();};
 $('panelX').onclick=()=>$('panel').style.display='none';
 function syncGfx(){document.querySelectorAll('#panel [data-g]').forEach(b=>
  b.classList.toggle('on',b.dataset.g===GFX));}
+function applyQuality(){
+ const q={low:0,mid:1,high:2}[GFX];
+ waterUniforms.uQuality.value=q;bottomUniforms.uQuality.value=q;
+ const [w,h]=GFX==='low'?[48,96]:GFX==='mid'?[64,128]:[80,160];
+ if(WAVE.w!==w)initWave(w,h);
+ sun.castShadow=GFX!=='low';}
 document.querySelectorAll('#panel [data-g]').forEach(b=>b.onclick=()=>{
  GFX=b.dataset.g;localStorage.setItem('koi-gfx',GFX);dprScale=1;applySize();syncGfx();
- sun.castShadow=GFX!=='low';});
+ applyQuality();});
 const MODES=[
- {icon:'☀️',sun:0xfff0d4,sunI:2.6,hemiI:1.05,bg:0x0e3d33,deep:0x0a4a4a,sky:0x9fd4e8,tint:0xffffff,glow:0,fire:0,sunU:1,exp:1.12},
- {icon:'🌇',sun:0xff9a4d,sunI:2.0,hemiI:0.75,bg:0x2a2a3d,deep:0x123a4a,sky:0xf2a56b,tint:0xffd9b0,glow:.7,fire:.25,sunU:.8,exp:1.05},
- {icon:'🌙',sun:0x9ab8ff,sunI:0.85,hemiI:0.42,bg:0x06181f,deep:0x062a33,sky:0x3a5a7a,tint:0x8fa8c8,glow:2.2,fire:.95,sunU:.35,exp:1.0}];
+ {icon:'☀️',sun:0xfff0d4,sunI:2.6,hemiI:1.05,bg:0x0e3d33,deep:0x0a4a5c,sky:0x9fd4e8,
+  skyTop:0x4f9fd2,horizon:0xdff4f2,sunCol:0xfff3d0,sunDir:[0.45,0.8,0.3],caustic:1,
+  tint:0xffffff,glow:0,fire:0,sunU:1,exp:1.12},
+ {icon:'🌇',sun:0xff9a4d,sunI:2.0,hemiI:0.75,bg:0x2a2a3d,deep:0x0d3448,sky:0xd98a5e,
+  skyTop:0x46589a,horizon:0xf7b978,sunCol:0xffa050,sunDir:[-0.72,0.30,0.25],caustic:.55,
+  tint:0xf2c9a0,glow:.7,fire:.25,sunU:.8,exp:1.05},
+ {icon:'🌙',sun:0x9ab8ff,sunI:0.85,hemiI:0.42,bg:0x06181f,deep:0x062a33,sky:0x3a5a7a,
+  skyTop:0x14263f,horizon:0x33506e,sunCol:0xcfe0ff,sunDir:[0.3,0.72,-0.42],caustic:.22,
+  tint:0x8fa8c8,glow:2.2,fire:.95,sunU:.4,exp:1.0}];
 let modeIdx=0;
 function applyMode(i){modeIdx=i;const m=MODES[i];$('dayBtn').textContent=m.icon;
  sun.color.set(m.sun);sun.intensity=m.sunI;hemi.intensity=m.hemiI;
  scene.background.set(m.bg);waterUniforms.uDeep.value.set(m.deep);
  waterUniforms.uSky.value.set(m.sky);waterUniforms.uSun.value=m.sunU;
+ waterUniforms.uSkyTop.value.set(m.skyTop);
+ waterUniforms.uHorizon.value.set(m.horizon);
+ waterUniforms.uSunColor.value.set(m.sunCol);
+ waterUniforms.uSunDir.value.set(...m.sunDir).normalize();
+ bottomUniforms.uCaustic.value=m.caustic;
  bottomUniforms.uTint.value.set(m.tint);renderer.toneMappingExposure=m.exp;
  lanternGlows.forEach(g=>g.emissiveIntensity=m.glow);
  if(fireflies)fireflies.material.opacity=m.fire;}
@@ -751,6 +901,9 @@ function updateKoi(k,dt){
  k.shadow.position.set(k.pos.x+0.22,-0.95,k.pos.z+0.3);
  k.shadow.rotation.z=-k.heading;
  const shScale=k.scale*(1.15+(-k.pos.y)*0.5);k.shadow.scale.set(shScale,shScale,1);
+ if(k.speed>1.5&&Math.random()<dt*4) // tail wake feeds the wave sim
+  injectWave(k.pos.x-Math.sin(k.heading)*0.6*k.scale,
+             k.pos.z-Math.cos(k.heading)*0.6*k.scale,0.22,0.10);
  if(k.mouthT<0){k.mouthT=2.5+Math.random()*5;
   if(Math.random()<0.6)addRipple(k.pos.x+Math.sin(k.heading)*0.6*k.scale,
    k.pos.z+Math.cos(k.heading)*0.6*k.scale,0.32);}
@@ -762,6 +915,7 @@ function animate(){
  requestAnimationFrame(animate);
  const dt=Math.min(clock.getDelta(),0.05);T+=dt;
  waterUniforms.uTime.value=T;bottomUniforms.uTime.value=T;
+ updateWaves(dt);
  for(const k of kois)updateKoi(k,dt);
  // food physics
  if(joltReady&&pellets.some(p=>p.body))joltIface.Step(dt,1);
@@ -787,10 +941,13 @@ function animate(){
    if(pel.mesh.scale.x<0.15)removePellet(pel);}}
  // lilies bob on ripples
  for(const l of lilies){
-  l.position.y=l.userData.baseY+Math.sin(T*1.15+l.userData.phase)*0.014;
-  l.rotation.x=Math.sin(T*0.9+l.userData.phase)*0.035;
-  l.rotation.z=Math.cos(T*0.8+l.userData.phase)*0.035;}
- for(const p of petals){p.m.position.y=0.02+Math.sin(T*1.4+p.phase)*0.01;
+  const wh=sampleWave(l.userData.x,l.userData.z);
+  l.position.y=l.userData.baseY+wh*0.045+Math.sin(T*1.15+l.userData.phase)*0.008;
+  l.rotation.x=Math.sin(T*0.9+l.userData.phase)*0.03
+   +(sampleWave(l.userData.x,l.userData.z+0.3)-sampleWave(l.userData.x,l.userData.z-0.3))*0.10;
+  l.rotation.z=Math.cos(T*0.8+l.userData.phase)*0.03
+   -(sampleWave(l.userData.x+0.3,l.userData.z)-sampleWave(l.userData.x-0.3,l.userData.z))*0.10;}
+ for(const p of petals){p.m.position.y=0.02+sampleWave(p.m.position.x,p.m.position.z)*0.04+Math.sin(T*1.4+p.phase)*0.006;
   p.m.rotation.y+=p.spin*dt;
   p.m.position.x+=Math.sin(T*0.25+p.phase)*0.03*dt;
   p.m.position.z+=Math.cos(T*0.2+p.phase)*0.03*dt;
@@ -830,16 +987,21 @@ function animate(){
  await buildRocks();       // meshoptimizer-simplified rocks first (nav obstacles)
  buildLilies();buildReeds();buildLanterns();buildKoi();buildAmbient();
  for(const k of kois){const p=randomPondPoint();setGoal(k,p.x,p.z,'wander');}
- applyMode(0);sun.castShadow=GFX!=='low';
+ applyMode(Math.min(2,Math.max(0,parseInt(params.get('mode')||'0')||0)));applyQuality();
  animate();
  const load=document.getElementById('load');
  load.style.opacity=0;setTimeout(()=>load.remove(),750);
  initRecastNav();          // lazy: pond already swims with steering fallback
  initJolt();               // lazy: food works arcade-style until Jolt lands
  if(params.get('demo')==='1'){ // headless self-check hook
-  setTimeout(()=>{dropFood(0.6,-1.2,10);addRipple(-1.4,1.6,1.4);
-   for(const k of kois.slice(0,4))fleeFrom(k,-1.4,1.6);},900);}
+  setTimeout(()=>{dropFood(0.6,-1.2,10);addRipple(-1.4,1.6,1.9);addRipple(1.5,-3.4,1.5);
+   for(const k of kois.slice(0,4))fleeFrom(k,-1.4,1.6);},900);
+  setTimeout(()=>{const h=document.getElementById('hint');
+   h.style.opacity=1;h.textContent='waveEnergy='+window.__koi.waveEnergy().toFixed(2)
+    +' grid='+window.__koi.waveGrid().join('x')+' fps~'+window.__fps;},3200);}
  window.__koi={kois:()=>kois.length,pellets:()=>pellets.length,
+  waveEnergy:()=>{let e=0;for(let i=0;i<WAVE.cur.length;i+=7)e+=Math.abs(WAVE.cur[i]);return e;},
+  waveGrid:()=>[WAVE.w,WAVE.h],
   states:()=>kois.map(k=>k.state),feed:(x,z)=>dropFood(x,z)};
 })();
 </script>
