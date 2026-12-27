@@ -2,6 +2,7 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Koi Pond — Thirtéèn</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎏</text></svg>">
 <meta name="description" content="Interactive top-view koi pond. Tap for ripples, drag to lead the koi, double-tap to feed them.">
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -48,7 +49,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0b2e2a;font-family:sy
 <script type="module">
 import * as THREE from 'three';
 import FastNoiseLite from './FastNoiseLite.js';
-// koi-pond-v2-water: dynamic wave-sim + soft sky reflection + caustic depth; Recast nav + Jolt + FastNoiseLite + meshoptimizer
+// koi-pond-v1-floor-caustics-fix: dynamic wave-sim + soft sky reflection + caustic depth; Recast nav + Jolt + FastNoiseLite + meshoptimizer
 const params=new URLSearchParams(location.search);
 const canvas=document.getElementById('c');
 const renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
@@ -57,7 +58,8 @@ renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.
 renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
 const scene=new THREE.Scene();scene.background=new THREE.Color(0x0e3d33);
 const camera=new THREE.PerspectiveCamera(46,1,.1,80);
-let GFX=localStorage.getItem('koi-gfx')||'high';
+let GFX='high';
+try{const g=localStorage.getItem('koi-gfx');if(['low','mid','high'].includes(g))GFX=g;}catch(e){}
 const DPR={low:1,mid:1.3,high:1.75};
 let dprScale=1;
 function applySize(){
@@ -95,7 +97,7 @@ sun.shadow.bias=-.0004;sun.shadow.normalBias=.03;scene.add(sun);scene.add(sun.ta
 // ---- shared ripple uniforms (touch / rain / food / koi mouths) ----
 const MAXR=28,ripples=[];
 for(let i=0;i<MAXR;i++)ripples.push(new THREE.Vector4(0,0,-99,0));
-let rippleIdx=0;const clock=new THREE.Clock();let T=0;
+const TOUCH_R=18;let rippleIdx=0,ambientIdx=0;const clock=new THREE.Clock();let T=0;
 // ---- dynamic wave physics: CPU heightfield, waves propagate / interfere / reflect off banks ----
 const WAVE={w:80,h:160,cur:null,prev:null,next:null,mask:null,data:null,tex:null,acc:0,windT:0,
  bx:4.7,bz:9.4};
@@ -149,8 +151,7 @@ function sampleWave(x,z){
  return WAVE.cur[j*WAVE.w+i];}
 function updateWaves(dt){
  WAVE.acc+=dt;const step=1/60;let n=0;
- const maxSteps=GFX==='low'?1:2;
- while(WAVE.acc>=step&&n<maxSteps){stepWave();WAVE.acc-=step;n++;}
+ while(WAVE.acc>=step&&n<3){stepWave();WAVE.acc-=step;n++;}
  if(WAVE.acc>step*3)WAVE.acc=0;
  WAVE.windT-=dt; // gentle wind gusts keep the surface alive
  if(WAVE.windT<0){WAVE.windT=0.35+Math.random()*0.5;
@@ -158,8 +159,11 @@ function updateWaves(dt){
   injectWave(p.x,p.z,0.55+Math.random()*0.5,0.045);}
 }
 initWave(GFX==='low'?48:GFX==='mid'?64:80,GFX==='low'?96:GFX==='mid'?128:160);
-function addRipple(x,z,strength=1){
- ripples[rippleIdx].set(x,z,T,strength);rippleIdx=(rippleIdx+1)%MAXR;
+function addRipple(x,z,strength=1,ambient=false){
+ let slot;
+ if(ambient){slot=TOUCH_R+ambientIdx;ambientIdx=(ambientIdx+1)%(MAXR-TOUCH_R);}
+ else{slot=rippleIdx;rippleIdx=(rippleIdx+1)%TOUCH_R;}
+ ripples[slot].set(x,z,T,strength);
  injectWave(x,z,0.16+strength*0.22,strength*0.42);}
 const rippleGLSL=`
  uniform vec4 uRip[${MAXR}];uniform float uTime;uniform sampler2D uWave;
@@ -185,7 +189,8 @@ const rippleGLSL=`
  for(let i=0;i<pos.count;i++){const x=pos.getX(i),z=pos.getZ(i);
   const pn=pondNorm(x,z);
   const bank=THREE.MathUtils.smoothstep(pn,1.0,1.45);
-  pos.setY(i,-0.55+bank*(0.55+0.35*Math.max(0,n2(x,z,.32)))+0.06*n2(x,z,1.6));
+  const basin=1.1*(1-THREE.MathUtils.smoothstep(pn,0.82,1.0)); // hole under the pond floor
+  pos.setY(i,-0.55-basin+bank*(0.55+0.35*Math.max(0,n2(x,z,.32)))+0.06*n2(x,z,1.6));
   tmp.copy(cA).lerp(cB,THREE.MathUtils.clamp(.5+.5*n2(x,z,.8),0,1));
   if(pn>0.98&&pn<1.14)tmp.lerp(cC,.65); // sandy rim
   col.push(tmp.r,tmp.g,tmp.b);}
@@ -194,6 +199,8 @@ const rippleGLSL=`
  ground.receiveShadow=true;scene.add(ground);
 }
 // ---- pond bottom: radial mesh, depth + caustics shader ----
+function floorY(x,z,s=Math.min(1,pondNorm(x,z)/1.02)){
+ return -0.42-0.91*Math.pow(1-s,1.4)+0.10*n2(x,z,.7)*(1-s);}
 const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex},
  uTint:{value:new THREE.Color(0xffffff)},uQuality:{value:2},uCaustic:{value:1}};
 {
@@ -201,10 +208,10 @@ const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex
  for(let ri=0;ri<=rings;ri++)for(let si=0;si<=segs;si++){
   const th=si/segs*Math.PI*2,s=ri/rings;
   const p=pondPoint(th,s*1.02);
-  const depth=-0.28-1.05*Math.pow(1-s,1.4)+0.10*n2(p.x,p.z,.7)*(1-s);
+  const depth=floorY(p.x,p.z,s);
   posA.push(p.x,depth,p.z);uvA.push(p.x,p.z);}
  for(let ri=0;ri<rings;ri++)for(let si=0;si<segs;si++){
-  const a=ri*(segs+1)+si,b=a+segs+1;idx.push(a,b,a+1,b,b+1,a+1);}
+  const a=ri*(segs+1)+si,b=a+segs+1;idx.push(a,a+1,b,b,a+1,b+1);}
  const g=new THREE.BufferGeometry();
  g.setAttribute('position',new THREE.Float32BufferAttribute(posA,3));
  g.setAttribute('uv',new THREE.Float32BufferAttribute(uvA,2));g.setIndex(idx);g.computeVertexNormals();
@@ -213,14 +220,14 @@ const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex
    gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
   fragmentShader:`varying vec2 vP;varying float vY;
    uniform vec3 uTint;uniform float uQuality,uCaustic;${rippleGLSL}
-   float caust(vec2 p,float t){vec2 i=p;float c=1.;float inten=.005;
+   float caust(vec2 uv,float t){vec2 p=mod(uv*6.28318,6.28318)-250.;vec2 i=p;float c=1.;float inten=.005;
     for(int n=0;n<4;n++){float tt=t*(1.-(3.5/float(n+1)));
      i=p+vec2(cos(tt-i.x)+sin(tt+i.y),sin(tt-i.y)+cos(tt+i.x));
      c+=1./length(vec2(p.x/(sin(i.x+tt)/inten),p.y/(cos(i.y+tt)/inten)));}
     c/=4.;c=1.17-pow(c,1.4);return pow(abs(c),7.);}
    float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
    void main(){
-    float depth=clamp((-vY-0.25)/1.1,0.,1.);
+    float depth=clamp((-vY-0.42)/0.91,0.,1.);
     vec2 grad=waveGrad(vP);
     float wh=waveH(vP);
     // refraction: surface waves bend where the bottom appears
@@ -243,7 +250,7 @@ const bottomUniforms={uTime:{value:0},uRip:{value:ripples},uWave:{value:WAVE.tex
      // second finer layer, counter-drifting, only where shallow enough to stay sharp
      ca+=0.55*caust(cp*1.9+vec2(3.7,-uTime*0.22),uTime*0.38)*(1.-depth);wsum+=0.55;}
     ca=pow(ca/wsum,0.8)*1.3;
-    float focus=mix(1.75,0.55,depth);               // depth-of-field falloff
+    float focus=mix(0.55,0.18,depth);               // depth-of-field falloff
     vec3 caTint=mix(vec3(.50,.92,.84),vec3(.88,.95,.58),clamp(.5+grad.x*1.4,0.,1.));
     col+=caTint*ca*focus*uCaustic;
     // wave lensing: crests focus light, troughs shade (soft, not ringy)
@@ -631,10 +638,11 @@ function randomPondPoint(maxNorm=0.82){
  for(let i=0;i<20;i++){const th=Math.random()*6.28,p=pondPoint(th,Math.sqrt(Math.random())*maxNorm);
   if(!rockSpots.some(([x,z,r])=>Math.hypot(p.x-x,p.z-z)<r+0.35))return p;}
  return new THREE.Vector3(0,0,0);}
-function setGoal(k,x,z,state){k.goal.set(x,k.pos.y,z);k.state=state;k.stateT=0;k.path=[];k.pathTimer=0;}
+function setGoal(k,x,z,state){
+ if(state!=='food'&&k.foodTarget){k.foodTarget.claimedBy=null;k.foodTarget=null;}k.goal.set(x,k.pos.y,z);k.state=state;k.stateT=0;k.path=[];k.pathTimer=0;}
 
 // ---- Jolt physics: floating food pellets (+ arcade fallback) ----
-let Jolt=null,joltBI=null,joltIface=null,joltReady=false;window.__jolt={ready:false};
+let Jolt=null,joltPos=null,joltVel=null,joltBI=null,joltIface=null,joltReady=false;window.__jolt={ready:false};
 const pellets=[];
 const pelletGeo=new THREE.SphereGeometry(0.075,10,8);
 const pelletMat=new THREE.MeshStandardMaterial({color:0xc97b3d,roughness:.8});
@@ -663,7 +671,8 @@ async function initJolt(){
   const st=new Jolt.BodyCreationSettings(floorShape,new Jolt.RVec3(0,-0.16,0),
    new Jolt.Quat(0,0,0,1),Jolt.EMotionType_Static,0);
   const floor=joltBI.CreateBody(st);joltBI.AddBody(floor.GetID(),Jolt.EActivation_DontActivate);
-  Jolt.destroy(st);joltReady=true;
+  Jolt.destroy(st);
+  joltPos=new Jolt.RVec3(0,0,0);joltVel=new Jolt.Vec3(0,0,0);joltReady=true;
  }catch(e){console.warn('Jolt unavailable, arcade food fallback',e)}
  window.__jolt={ready:joltReady};
 }
@@ -678,8 +687,9 @@ function dropFood(x,z,n=9){
    body:null,age:0,claimedBy:null,bobPhase:Math.random()*6.28};
   if(joltReady){try{
    const shape=new Jolt.SphereShape(0.075);
-   const st=new Jolt.BodyCreationSettings(shape,new Jolt.RVec3(px,mesh.position.y,pz),
-    new Jolt.Quat(0,0,0,1),Jolt.EMotionType_Dynamic,1);
+   joltPos.Set(px,mesh.position.y,pz);const rot=new Jolt.Quat(0,0,0,1);
+   const st=new Jolt.BodyCreationSettings(shape,joltPos,rot,Jolt.EMotionType_Dynamic,1);
+   Jolt.destroy(rot);
    st.mRestitution=0.35;st.mFriction=0.4;st.mLinearDamping=0.6;
    pel.body=joltBI.CreateBody(st);joltBI.AddBody(pel.body.GetID(),Jolt.EActivation_Activate);
    Jolt.destroy(st);}catch(e){pel.body=null}}
@@ -752,7 +762,7 @@ function buildAmbient(){
 const ray=new THREE.Raycaster(),ndc=new THREE.Vector2();
 const waterPlane=new THREE.Plane(new THREE.Vector3(0,1,0),0);
 let pointerDown=false,dragging=false,downAt=0,downXY=null,lastTapAt=0,lastTapXY=null;
-let finger=null,feedArmed=false,hintFaded=false;
+let finger=null,feedArmed=false,hintFaded=false,pointerId=null;
 function pondHit(ev){
  ndc.set(ev.clientX/innerWidth*2-1,-(ev.clientY/innerHeight)*2+1);
  ray.setFromCamera(ndc,camera);
@@ -761,7 +771,8 @@ function pondHit(ev){
 function fadeHint(){if(!hintFaded){hintFaded=true;
  setTimeout(()=>document.getElementById('hint').style.opacity=0,2600);}}
 canvas.addEventListener('pointerdown',ev=>{
- canvas.setPointerCapture(ev.pointerId);pointerDown=true;dragging=false;
+ if(pointerDown){const h=pondHit(ev);if(h&&pondNorm(h.x,h.z)<1.0)addRipple(h.x,h.z,1.0);return;}
+ pointerId=ev.pointerId;canvas.setPointerCapture(ev.pointerId);pointerDown=true;dragging=false;
  downAt=performance.now();downXY=[ev.clientX,ev.clientY];
  const hit=pondHit(ev);if(!hit)return;finger=hit;fadeHint();
  if(pondNorm(hit.x,hit.z)>1.02)return;
@@ -769,7 +780,7 @@ canvas.addEventListener('pointerdown',ev=>{
  for(const k of kois)if(Math.hypot(k.pos.x-hit.x,k.pos.z-hit.z)<2.1)fleeFrom(k,hit.x,hit.z);
 });
 canvas.addEventListener('pointermove',ev=>{
- if(!pointerDown)return;
+ if(!pointerDown||ev.pointerId!==pointerId)return;
  const hit=pondHit(ev);if(!hit)return;finger=hit;
  if(downXY&&Math.hypot(ev.clientX-downXY[0],ev.clientY-downXY[1])>14)dragging=true;
  if(dragging&&pondNorm(hit.x,hit.z)<1.0){
@@ -783,6 +794,7 @@ canvas.addEventListener('pointermove',ev=>{
    setGoal(k,hit.x+Math.cos(a)*0.75,hit.z+Math.sin(a)*0.75,'follow');});
  }});
 canvas.addEventListener('pointerup',ev=>{
+ if(ev.pointerId!==pointerId)return;
  pointerDown=false;finger=null;
  const hit=pondHit(ev);const quick=performance.now()-downAt<350;
  if(hit&&quick&&!dragging&&pondNorm(hit.x,hit.z)<1.0){
@@ -790,16 +802,17 @@ canvas.addEventListener('pointerup',ev=>{
   const dbl=lastTapXY&&now-lastTapAt<380&&
    Math.hypot(ev.clientX-lastTapXY[0],ev.clientY-lastTapXY[1])<60;
   if(feedArmed||dbl){dropFood(hit.x,hit.z);feedArmed=false;
-   document.getElementById('feedBtn').classList.remove('on');lastTapAt=0;lastTapXY=null;}
+   document.getElementById('feedBtn').classList.remove('on');document.getElementById('hint').style.opacity=0;lastTapAt=0;lastTapXY=null;}
   else{lastTapAt=now;lastTapXY=[ev.clientX,ev.clientY];}
  }
  dragging=false;downXY=null;});
-canvas.addEventListener('pointercancel',()=>{pointerDown=false;dragging=false;finger=null});
+canvas.addEventListener('pointercancel',ev=>{if(ev.pointerId!==pointerId)return;pointerDown=false;dragging=false;finger=null});
 
 // ---- UI ----
 const $=id=>document.getElementById(id);
 $('feedBtn').onclick=()=>{feedArmed=!feedArmed;$('feedBtn').classList.toggle('on',feedArmed);
- if(feedArmed)$('hint').style.opacity=1,$('hint').textContent='Tap the water to drop food 🍡';};
+ $('hint').style.opacity=feedArmed?1:0;
+ if(feedArmed)$('hint').textContent='Tap the water to drop food 🍡';};
 $('rainBtn').onclick=()=>{rainOn=!rainOn;rainPts.visible=rainOn;
  $('rainBtn').classList.toggle('on',rainOn);};
 $('fsBtn').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();
@@ -815,7 +828,7 @@ function applyQuality(){
  if(WAVE.w!==w)initWave(w,h);
  sun.castShadow=GFX!=='low';}
 document.querySelectorAll('#panel [data-g]').forEach(b=>b.onclick=()=>{
- GFX=b.dataset.g;localStorage.setItem('koi-gfx',GFX);dprScale=1;applySize();syncGfx();
+ GFX=b.dataset.g;try{localStorage.setItem('koi-gfx',GFX)}catch(e){}dprScale=1;applySize();syncGfx();
  applyQuality();});
 const MODES=[
  {icon:'☀️',sun:0xfff0d4,sunI:2.6,hemiI:1.05,bg:0x0e3d33,deep:0x0a4a5c,sky:0x9fd4e8,
@@ -853,11 +866,14 @@ function updateKoi(k,dt){
    if(pellets.length)seekFood(k);
    if(!k.foodTarget){const p=randomPondPoint();setGoal(k,p.x,p.z,'wander');}}
   else{k.goal.set(k.foodTarget.pos.x,k.pos.y,k.foodTarget.pos.z);
-   if(goalDist<0.42*k.scale+0.15){ // gulp!
+   const mouth=Math.hypot(k.goal.x-k.pos.x-Math.sin(k.heading)*0.5*k.scale,
+     k.goal.z-k.pos.z-Math.cos(k.heading)*0.5*k.scale);
+   if(goalDist<0.42*k.scale+0.15||mouth<0.28){ // gulp!
     const pel=k.foodTarget;addRipple(pel.pos.x,pel.pos.z,0.8);
     removePellet(pel);k.foodTarget=null;k.gulp=0.35;
     if(pellets.length)seekFood(k);
     else{const p=randomPondPoint();setGoal(k,p.x,p.z,'wander');}}}}
+ if(k.state==='wander'&&pellets.length&&k.pathTimer<=0)seekFood(k);
  if(k.state==='wander'&&goalDist<0.55){
   const p=randomPondPoint();setGoal(k,p.x,p.z,'wander');}
  if(k.state==='follow'&&!pointerDown){
@@ -865,24 +881,25 @@ function updateKoi(k,dt){
  if(k.pathTimer<=0){k.pathTimer=0.8+Math.random()*0.5;
   const p=navPath(k.pos,k.goal);k.path=p&&p.length?p:[{x:k.goal.x,z:k.goal.z}];}
  while(k.path.length>1&&Math.hypot(k.path[0].x-k.pos.x,k.path[0].z-k.pos.z)<0.4)k.path.shift();
- const wp=k.path[0]||k.goal;
+ const wp=k.state==='food'&&goalDist<1.2?k.goal:k.path[0]||k.goal;
  let desired=Math.atan2(wp.x-k.pos.x,wp.z-k.pos.z);
  // separation
  for(const o of kois){if(o===k)continue;
   const dx=k.pos.x-o.pos.x,dz=k.pos.z-o.pos.z,d=Math.hypot(dx,dz);
   if(d>0.001&&d<1.0){const away=Math.atan2(dx,dz);
-   desired+=wrapAngle(away-desired)*(1.0-d)*1.1;}}
+   desired+=wrapAngle(away-desired)*(1.0-d)*(k.state==='food'?0.35:1.1);}}
  // stay in pond + avoid rocks/lilies
  if(pondNorm(k.pos.x,k.pos.z)>0.88)
   desired+=wrapAngle(Math.atan2(-k.pos.x,-k.pos.z)-desired)*0.8;
  for(const [x,z,r] of rockSpots){const dx=k.pos.x-x,dz=k.pos.z-z,d=Math.hypot(dx,dz);
+  if(k.state==='food'&&Math.hypot(k.goal.x-x,k.goal.z-z)<r+0.45)continue;
   if(d<r+0.45&&d>0.001)desired+=wrapAngle(Math.atan2(dx,dz)-desired)*0.85;}
  const turn=wrapAngle(desired-k.heading);
- const maxTurn=(k.state==='flee'?3.4:1.7)*dt;
+ const maxTurn=(k.state==='flee'?3.4:k.state==='food'?3.2:1.7)*dt;
  k.heading+=THREE.MathUtils.clamp(turn,-maxTurn,maxTurn);
  let targetSpeed=k.cruise;
  if(k.state==='flee')targetSpeed=2.7;
- else if(k.state==='food')targetSpeed=1.55;
+ else if(k.state==='food')targetSpeed=Math.min(1.55,0.35+goalDist); // brake on approach
  else if(k.state==='follow')targetSpeed=goalDist>1.4?1.9:0.75;
  if(k.state==='wander')targetSpeed=k.cruise*(0.75+0.45*Math.sin(T*0.35+k.seed*2.1));
  k.speed+=(targetSpeed-k.speed)*Math.min(1,dt*(k.state==='flee'?5:1.6));
@@ -898,7 +915,7 @@ function updateKoi(k,dt){
  if(k.gulp>0){k.gulp-=dt;const s=k.scale*(1+Math.sin(k.gulp/0.35*Math.PI)*0.12);
   k.group.scale.setScalar(s);}else k.group.scale.setScalar(k.scale);
  bendKoi(k,dt);
- k.shadow.position.set(k.pos.x+0.22,-0.95,k.pos.z+0.3);
+ k.shadow.position.set(k.pos.x+0.22,floorY(k.pos.x+0.22,k.pos.z+0.3)+0.08,k.pos.z+0.3);
  k.shadow.rotation.z=-k.heading;
  const shScale=k.scale*(1.15+(-k.pos.y)*0.5);k.shadow.scale.set(shScale,shScale,1);
  if(k.speed>1.5&&Math.random()<dt*4) // tail wake feeds the wave sim
@@ -906,7 +923,7 @@ function updateKoi(k,dt){
              k.pos.z-Math.cos(k.heading)*0.6*k.scale,0.22,0.10);
  if(k.mouthT<0){k.mouthT=2.5+Math.random()*5;
   if(Math.random()<0.6)addRipple(k.pos.x+Math.sin(k.heading)*0.6*k.scale,
-   k.pos.z+Math.cos(k.heading)*0.6*k.scale,0.32);}
+   k.pos.z+Math.cos(k.heading)*0.6*k.scale,0.32,true);}
 }
 
 // ---- main loop + adaptive quality ----
@@ -924,11 +941,11 @@ function animate(){
   if(pel.body&&joltReady){
    const p=pel.body.GetPosition();pel.pos.set(p.GetX(),p.GetY(),p.GetZ());
    if(pel.pos.y<0.02){ // buoyancy: float on surface
-    joltBI.SetPosition(pel.body.GetID(),new Jolt.RVec3(pel.pos.x,0.02,pel.pos.z),
-     Jolt.EActivation_Activate);
+    joltPos.Set(pel.pos.x,0.02,pel.pos.z);
+    joltBI.SetPosition(pel.body.GetID(),joltPos,Jolt.EActivation_Activate);
     const v=pel.body.GetLinearVelocity();
-    joltBI.SetLinearVelocity(pel.body.GetID(),
-     new Jolt.Vec3(v.GetX()*0.985,0,v.GetZ()*0.985));pel.pos.y=0.02;}
+    joltVel.Set(v.GetX()*0.985,0,v.GetZ()*0.985);
+    joltBI.SetLinearVelocity(pel.body.GetID(),joltVel);pel.pos.y=0.02;}
   }else{
    pel.vel.y-=3.2*dt;pel.pos.addScaledVector(pel.vel,dt);
    if(pel.pos.y<0.02){pel.pos.y=0.02;pel.vel.y=0;pel.vel.x*=0.985;pel.vel.z*=0.985;}
@@ -971,7 +988,7 @@ function animate(){
    rp.setY(i,y);}
   rp.needsUpdate=true;rainRippleT-=dt;
   if(rainRippleT<0){rainRippleT=0.06;const p=randomPondPoint(0.95);
-   addRipple(p.x,p.z,0.4);}}
+   addRipple(p.x,p.z,0.4,true);}}
  renderer.render(scene,camera);
  // adaptive DPR: keep max fps on phone
  fpsAcc+=dt;fpsN++;fpsTimer+=dt;
